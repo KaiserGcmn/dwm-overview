@@ -1,0 +1,834 @@
+#!/usr/bin/python3
+"""All workspaces of dwm at a glance, each with small pictures of its windows.
+
+  dwm-overview              open it, or close it if it is open
+  dwm-overview --wait       stay loaded in the background, so that it opens at once
+
+A click on a window goes to it, a click beside the windows only to their workspace. A window can be pulled
+to another workspace; the cross in its corner or the middle button closes it. Keys: the arrows and Return,
+1 to 9 for a workspace, with Shift to send the marked window there, Delete to close it, Esc to go back.
+
+The pictures come from dwm, which needs a patch for it (see README.md). It makes one right before a window is
+hidden; those that are on the screen are taken when this opens. So nothing runs while it is closed. Windows that
+lie beside each other are shown where they are; those that cover each other, as in monocle, side by side.
+
+The window is not managed by dwm and holds neither the keyboard nor the pointer, only the focus: the keys of
+dwm go on working in it, and a screen locker can start.
+
+Colours, corners and the font: ~/.config/dwm-overview.conf, see dwm-overview.conf.example.
+"""
+import os
+import socket
+import sys
+
+PLACE = os.path.join(os.environ.get('XDG_RUNTIME_DIR') or os.path.expanduser('~/.cache'),
+                     'dwm-overview' + os.environ.get('DISPLAY', '').replace('/', '_'))
+
+
+def running():
+    """Tell the one that runs already to open or close. False if there is none."""
+    with socket.socket(socket.AF_UNIX) as s:
+        try:
+            s.connect(PLACE)
+            s.send(b't')
+            return True
+        except OSError:
+            return False
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] not in ([], ['--wait']):
+        sys.exit(0 if print(__doc__.strip()) or sys.argv[1] in ('-h', '--help') else 2)
+    if running():               # asked before anything big is loaded
+        sys.exit('dwm-overview: one is waiting already' if sys.argv[1:] else 0)
+
+import ctypes as C  # noqa: E402
+import math  # noqa: E402
+import re  # noqa: E402
+import select  # noqa: E402
+import signal  # noqa: E402
+import time  # noqa: E402
+
+import cairo  # noqa: E402
+import gi  # noqa: E402
+gi.require_version('Gtk', '3.0')
+gi.require_version('Gdk', '3.0')
+gi.require_version('GdkX11', '3.0')
+gi.require_version('PangoCairo', '1.0')
+from gi.repository import Gdk, GdkX11, Gio, GLib, Gtk, Pango, PangoCairo    # noqa: E402  GdkX11: for get_xid()
+
+OPEN, VIEW, FOCUS, TAG, CLOSE = range(5)        # also in overview.h
+TILE, FLOAT, ONE = range(3)                     # the layouts, as the patch numbers them
+ANSWER = 0.6            # seconds dwm has to send the first list
+EDGE, GAP, HEAD, INSIDE, BETWEEN = 40, 28, 30, 10, 10       # around all, between cards, above one, in it, between windows
+STRIP, CROSS = 22, 20   # the title in a window, the button that closes it
+HIDDEN = 0.6            # of a window behind others: then they are shown side by side
+PULL = 6                # pixels until a press becomes a pull
+ICONS = {'urxvt': 'utilities-terminal', 'xterm': 'utilities-terminal', 'st-256color': 'utilities-terminal'}
+
+
+# ---------------------------------------------------------------- how it looks
+CONFIG = os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config')
+LOOK = {'background': '#0a0c0f', 'card': '#101318', 'aimed': '#1a2330', 'line': '#3a4045', 'faint': '#1a1e22',
+        'accent': '#6baaee', 'selected': '#1d355a', 'text': '#e2e4e8', 'dim': '#a9bbc5', 'title': '#0f1216',
+        'blank': '#1a1f26', 'close': '#e5646e', 'corners': '10', 'font': 'monospace'}
+
+
+def read_look():
+    """The defaults, over them the colours chosen in devuan-config, if that is what runs here, and over them the
+    file of the user."""
+    look = dict(LOOK)
+    try:
+        with open(os.path.join(CONFIG, 'appearance/colors')) as f:
+            pairs = [line.split() for line in f if len(line.split()) == 2]
+        chosen = {old.lower(): new for old, new in pairs}
+        look = {name: chosen.get(value, value) for name, value in look.items()}
+        look['corners'] = chosen.get('radius', look['corners'])
+    except FileNotFoundError:
+        pass
+    path = os.path.join(CONFIG, 'dwm-overview.conf')
+    try:
+        with open(path) as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        lines = []
+    for number, line in enumerate(lines, 1):
+        name, equal, value = (part.strip() for part in line.partition('='))
+        if not name or name.startswith('#'):
+            continue
+        good = name in LOOK and equal and (value if name == 'font' else re.fullmatch(
+            r'\d{1,2}' if name == 'corners' else '#[0-9a-fA-F]{6}', value))
+        if good:
+            look[name] = value
+        else:
+            print('dwm-overview: %s, line %d is not understood: %s' % (path, number, line), file=sys.stderr)
+    return look
+
+
+def xdisplay(display):
+    """GTK's own connection to the X server, for ctypes."""
+    pointer = C.pythonapi.PyCapsule_GetPointer
+    pointer.restype, pointer.argtypes = C.c_void_p, [C.py_object, C.c_char_p]
+    get = C.CDLL('libgdk-3.so.0').gdk_x11_display_get_xdisplay
+    get.restype, get.argtypes = C.c_void_p, [C.c_void_p]
+    return get(pointer(display.__gpointer__, None))
+
+
+# ---------------------------------------------------------------- dwm
+class Message(C.Structure):
+    _fields_ = [('type', C.c_int), ('serial', C.c_ulong), ('send_event', C.c_int), ('display', C.c_void_p),
+                ('window', C.c_ulong), ('kind', C.c_ulong), ('format', C.c_int), ('data', C.c_long * 5)]
+
+
+class Window:
+    """A window as dwm describes it."""
+    def __init__(self, numbers, title, kind):
+        self.xid, self.tags, self.x, self.y, self.w, self.h, self.focused, self.floating, *self.shot = numbers
+        self.title, self.kind = title or kind or 'Window', kind
+
+
+class Dwm:
+    """Asks dwm for the windows and tells it what to do. It has a connection of its own: a window or a picture
+    that has just gone then is no error that GTK would end for."""
+    PROPERTY_CHANGE, REDIRECT, NOTIFY, CLIENT_MESSAGE, PROPERTY_NOTIFY = 1 << 22, 1 << 20, 1 << 19, 33, 28
+
+    def __init__(self):
+        x = self.x = C.CDLL('libX11.so.6')
+        x.XOpenDisplay.restype, x.XDefaultRootWindow.restype, x.XInternAtom.restype = C.c_void_p, C.c_ulong, C.c_ulong
+        x.XGetWindowProperty.argtypes = [C.c_void_p, C.c_ulong, C.c_ulong, C.c_long, C.c_long, C.c_int, C.c_ulong] + [C.c_void_p] * 5
+        x.XSetInputFocus.argtypes = [C.c_void_p, C.c_ulong, C.c_int, C.c_ulong]
+        display = x.XOpenDisplay(None)
+        if not display:
+            raise OSError('no X display')
+        self.d, self.serial = C.c_void_p(display), int(time.monotonic() * 1000) & 0x3fffffff
+        self.root = x.XDefaultRootWindow(self.d)
+        self.list, self.names = (x.XInternAtom(self.d, name, 0) for name in (b'_DWM_OVERVIEW', b'_DWM_OVERVIEW_NAMES'))
+        x.XSelectInput(self.d, C.c_ulong(self.root), C.c_long(self.PROPERTY_CHANGE))
+        x.XFlush(self.d)
+        self.fd = x.XConnectionNumber(self.d)
+
+    def tell(self, what, value=0, window=0):
+        ev = (C.c_long * 24)()
+        message = C.cast(ev, C.POINTER(Message)).contents
+        message.type, message.window, message.kind, message.format = self.CLIENT_MESSAGE, self.root, self.list, 32
+        message.data[:] = [what, value, window, self.serial, 0]
+        self.x.XSendEvent(self.d, C.c_ulong(self.root), 0, C.c_long(self.REDIRECT | self.NOTIFY), C.byref(ev))
+        self.x.XFlush(self.d)
+
+    def read(self, name):
+        """A property of the root window: a list of numbers or a text; None if it is not there."""
+        kind, size, count, rest, data = C.c_ulong(), C.c_int(), C.c_ulong(), C.c_ulong(), C.c_void_p()
+        self.x.XGetWindowProperty(self.d, self.root, name, 0, 1 << 20, 0, 0, *map(C.byref, (kind, size, count, rest, data)))
+        if not data:
+            return None
+        try:
+            if size.value == 32:
+                return C.cast(data, C.POINTER(C.c_long))[:count.value]
+            return C.string_at(data, count.value).decode(errors='replace')
+        finally:
+            self.x.XFree(data)
+
+    def changed(self, wait=0.0):
+        """Has the list been written since the last call? Waits for it so many seconds at most. Reading something from
+        the X server also takes in what it told meanwhile, so do not wait at the connection without asking here."""
+        if wait and not self.x.XPending(self.d):
+            select.select([self.fd], [], [], wait)
+        ev, found = (C.c_long * 24)(), False
+        while self.x.XPending(self.d):
+            self.x.XNextEvent(self.d, C.byref(ev))
+            # XPropertyEvent: type, serial, send_event, display, window, atom
+            found |= ev[0] & 0xffffffff == self.PROPERTY_NOTIFY and C.c_ulong(ev[5]).value == self.list
+        return found
+
+    def open(self, xid):
+        """Tell dwm that this window will cover the others. False if it does not answer: it has no patch."""
+        self.tell(OPEN, xid)
+        end = time.monotonic() + ANSWER
+        while time.monotonic() < end:
+            numbers = self.read(self.list) if self.changed(ANSWER) else None
+            if numbers and numbers[0] == self.serial:
+                return True
+        return False
+
+    def windows(self):
+        """(numbers about the monitor, its windows); (None, []) while dwm is writing them: it says when it is done."""
+        numbers, names = self.read(self.list), (self.read(self.names) or '').split('\0')
+        if not numbers or str(numbers[1]) != names[0]:
+            return None, []
+        return numbers[2:16], [Window(numbers[17 + 12 * i:29 + 12 * i], *names[2 * i + 1:2 * i + 3]) for i in range(numbers[16])]
+
+    def close(self):
+        self.x.XCloseDisplay(self.d)
+
+    def take_focus(self, xid):
+        self.x.XSetInputFocus(self.d, xid, 1, 0)        # 1: to what is under the pointer when this window goes
+        self.x.XFlush(self.d)
+
+
+class Scaler:
+    """Makes the pictures of dwm as small as they are shown. The X server does it, on the graphics chip: to fetch
+    one took 4 ms, this 0.1. It works on GTK's connection, so it is in order with what cairo draws."""
+    REPEAT, PAD, SOURCE, RGB24 = 1 << 0, 2, 1, 1
+
+    class Attributes(C.Structure):          # XRenderPictureAttributes; repeat is the only one that is used
+        _fields_ = [('repeat', C.c_int), ('others', C.c_long * 12)]
+
+    def __init__(self, window):
+        self.window, self.display = window, window.get_display()
+        self.d, self.cairo = C.c_void_p(xdisplay(self.display)), C.CDLL('libcairo.so.2')
+        self.x, r = C.CDLL('libX11.so.6'), C.CDLL('libXrender.so.1')
+        self.r = r
+        r.XRenderFindStandardFormat.restype, r.XRenderCreatePicture.restype = C.c_void_p, C.c_ulong
+        r.XRenderCreatePicture.argtypes = [C.c_void_p, C.c_ulong, C.c_void_p, C.c_ulong, C.c_void_p]
+        r.XRenderSetPictureTransform.argtypes = [C.c_void_p, C.c_ulong, C.c_void_p]
+        r.XRenderSetPictureFilter.argtypes = [C.c_void_p, C.c_ulong, C.c_char_p, C.c_void_p, C.c_int]
+        r.XRenderComposite.argtypes = [C.c_void_p, C.c_int] + [C.c_ulong] * 3 + [C.c_int] * 6 + [C.c_uint] * 2
+        r.XRenderFreePicture.argtypes = self.x.XFreePixmap.argtypes = [C.c_void_p, C.c_ulong]
+        self.x.XCreatePixmap.restype = self.cairo.cairo_xlib_surface_get_drawable.restype = C.c_ulong
+        self.x.XCreatePixmap.argtypes = [C.c_void_p, C.c_ulong] + [C.c_uint] * 3
+        for call in (self.cairo.cairo_xlib_surface_get_drawable, self.cairo.cairo_surface_flush, self.cairo.cairo_surface_mark_dirty):
+            call.argtypes = [C.c_void_p]
+        self.format = r.XRenderFindStandardFormat(self.d, self.RGB24)
+
+    def scaled(self, shot, w, h):
+        """The picture from its top left corner on, filling w x h without being pulled out of shape: its place may have
+        another shape now. None if it has gone."""
+        pixmap, have_w, have_h, _ = shot
+        if not pixmap:
+            return None
+        result = self.window.create_similar_surface(cairo.Content.COLOR, w, h)
+        surface = C.c_void_p.from_address(id(result) + 16).value       # PycairoSurface in py3cairo.h: after the head
+        self.cairo.cairo_surface_flush(surface)
+        self.display.error_trap_push()
+        pad, spare = self.Attributes(repeat=self.PAD), []
+        picture = lambda drawable: self.r.XRenderCreatePicture(self.d, drawable, self.format, self.REPEAT, C.byref(pad))
+        share, source = min(have_w / w, have_h / h), picture(pixmap)    # pixels of the picture for one that is shown
+        pictures = [source]
+        while share > 2:                                                # by halves, so every pixel counts
+            have_w, have_h, share = (have_w + 1) // 2, (have_h + 1) // 2, share / 2
+            spare.append(self.x.XCreatePixmap(self.d, self.window.get_xid(), have_w, have_h, 24))
+            pictures.append(picture(spare[-1]))
+            self.copy(pictures[-2], pictures[-1], 2, have_w, have_h)
+        pictures.append(picture(self.cairo.cairo_xlib_surface_get_drawable(surface)))
+        self.copy(pictures[-2], pictures[-1], share, w, h)
+        for one in pictures:
+            self.r.XRenderFreePicture(self.d, one)
+        for one in spare:
+            self.x.XFreePixmap(self.d, one)
+        failed = self.display.error_trap_pop()
+        self.cairo.cairo_surface_mark_dirty(surface)
+        return None if failed else result
+
+    def background(self, picture):
+        """Let the X server show this picture by itself as soon as the window appears."""
+        surface = C.c_void_p.from_address(id(picture) + 16).value
+        self.cairo.cairo_surface_flush(surface)
+        self.x.XSetWindowBackgroundPixmap(self.d, C.c_ulong(self.window.get_xid()), C.c_ulong(
+            self.cairo.cairo_xlib_surface_get_drawable(surface)))
+
+    def copy(self, source, target, share, w, h):
+        fixed = round(share * 65536)
+        self.r.XRenderSetPictureTransform(self.d, source, (C.c_int * 9)(fixed, 0, 0, 0, fixed, 0, 0, 0, 65536))
+        self.r.XRenderSetPictureFilter(self.d, source, b'bilinear', None, 0)
+        self.r.XRenderComposite(self.d, self.SOURCE, source, 0, target, 0, 0, 0, 0, 0, 0, w, h)
+
+
+# ---------------------------------------------------------------- where everything goes
+def grid(count, width, height, wide, high):
+    """Columns and scale with which count workspaces of wide x high are largest in width x height."""
+    best = 0, 1
+    for columns in range(1, count + 1):
+        rows = math.ceil(count / columns)
+        scale = min((width - 2 * EDGE - (columns - 1) * GAP) / columns / wide,
+                    ((height - 2 * EDGE - (rows - 1) * GAP) / rows - HEAD) / high)
+        if scale > best[0] + 1e-6:
+            best = scale, columns
+    return best[1], best[0]
+
+
+def overlap(a, b):
+    """The area that two places have in common."""
+    return max(0, min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0])) * max(0, min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1]))
+
+
+def tiled(windows, area, masters, share):
+    """Where dwm puts the windows of a workspace in the layout TILE, as tile() in dwm.c does. Those of a workspace that
+    is not shown still have the place from before, for example from the one they were taken from."""
+    x, y, w, h = area
+    flat = [o for o in windows if not o.floating]
+    wide = (round(w * share) if masters else 0) if len(flat) > masters else w
+    places, ends = {}, [0, 0]
+    for i, o in enumerate(flat):
+        side = i >= masters                         # 0: the masters at the left, 1: the others
+        high = (h - ends[side]) // ((len(flat) if side else min(len(flat), masters)) - i)
+        places[o.xid] = x + wide * side, y + ends[side], w - wide if side else wide, high
+        ends[side] += high
+    return [places.get(o.xid, (o.x, o.y, o.w, o.h)) for o in windows]
+
+
+def spread(places, area, room):
+    """The windows with these places on the monitor in room (x, y, w, h), which stands for its part area: where they are,
+    the later ones on top, or side by side when one is hardly seen behind another."""
+    x, y, w, h = room
+    ax, ay, aw, ah = area
+    scale = min(w / aw, h / ah)
+    inside = all(ax - 2 <= p[0] and ay - 2 <= p[1] and p[0] + p[2] <= ax + aw + 2 and p[1] + p[3] <= ay + ah + 2 for p in places)
+    if inside and all(sum(overlap(low, above) for above in places[i + 1:]) <= HIDDEN * low[2] * low[3] for i, low in enumerate(places)):
+        trim = 3 if len(places) > 1 else 0          # a little room between those that touch
+        return [(round(x + (px - ax) * scale) + trim, round(y + (py - ay) * scale) + trim,
+                 max(8, round(pw * scale) - 2 * trim), max(8, round(ph * scale) - 2 * trim)) for px, py, pw, ph in places]
+    count, best = len(places), None
+    for columns in range(1, count + 1):
+        rows = math.ceil(count / columns)
+        cell = (w - (columns - 1) * BETWEEN) / columns, (h - (rows - 1) * BETWEEN) / rows
+        scales = [min(cell[0] / p[2], cell[1] / p[3], scale) for p in places]
+        if best is None or sum(scales) > best[0] + 1e-6:
+            best = sum(scales), columns, rows, cell, scales
+    _, columns, rows, cell, scales = best
+    result = []
+    for i, (p, s) in enumerate(zip(places, scales)):
+        row, column = divmod(i, columns)
+        here = min(columns, count - row * columns)              # the last row may have fewer: in the middle
+        left = x + (w - here * cell[0] - (here - 1) * BETWEEN) / 2 + column * (cell[0] + BETWEEN)
+        top = y + row * (cell[1] + BETWEEN)
+        pw, ph = max(8, round(p[2] * s)), max(8, round(p[3] * s))
+        result.append((round(left + (cell[0] - pw) / 2), round(top + (cell[1] - ph) / 2), pw, ph))
+    return result
+
+
+class Card:
+    """A workspace: its number from 0, its place, and the windows in it as (window, place)."""
+    def __init__(self, number, place):
+        self.number, self.place, self.items = number, place, []
+        self.mask = 1 << number
+
+
+def hit(place, x, y):
+    return place[0] <= x < place[0] + place[2] and place[1] <= y < place[1] + place[3]
+
+
+# ---------------------------------------------------------------- icons
+KNOWN = {}      # window class -> icon name, from the menu entries of the programs
+
+
+def learn():
+    """Which icon belongs to which window class; takes some hundredths of a second, so before it is needed."""
+    if not KNOWN:
+        KNOWN[''] = None
+        for app in Gio.AppInfo.get_all():
+            icon = app.get_icon()
+            if isinstance(app, Gio.DesktopAppInfo) and icon:
+                for key in (app.get_startup_wm_class(), os.path.splitext(app.get_id() or '')[0]):
+                    if key:
+                        KNOWN.setdefault(key.lower(), icon.to_string())
+
+
+def icon_of(kind, size):
+    """The icon of a window class as a pixbuf, or None."""
+    theme, kind = Gtk.IconTheme.get_default(), kind.lower()
+    learn()
+    for name in (ICONS.get(kind), KNOWN.get(kind), kind, 'application-x-executable'):
+        try:
+            if name and os.path.isabs(name):
+                info = theme.lookup_by_gicon(Gio.FileIcon.new(Gio.File.new_for_path(name)), size, Gtk.IconLookupFlags.FORCE_SIZE)
+            else:
+                info = theme.lookup_icon(name, size, Gtk.IconLookupFlags.FORCE_SIZE) if name else None
+            if info:
+                return info.load_icon()
+        except GLib.Error:          # a damaged file
+            pass
+    return None
+
+
+# ---------------------------------------------------------------- the window
+class Overview(Gtk.Window):
+    def __init__(self, closed):
+        super().__init__(type=Gtk.WindowType.POPUP, title='Overview')
+        self.closed = closed
+        self.set_app_paintable(True)
+        self.add_events(Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK
+                        | Gdk.EventMask.KEY_PRESS_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
+        self.look, self.dwm, self.watch = read_look(), None, 0
+        self.cards, self.pictures, self.icons = [], {}, {}
+        self.marked = None          # (card, window id) that has the frame
+        self.pressed = self.pulled = self.pointer = None
+        self.over_cross = self.leaving = False
+        for signal, call in (('draw', self.on_draw), ('map-event', self.on_map), ('key-press-event', self.on_key),
+                             ('motion-notify-event', self.on_motion), ('button-press-event', self.on_press),
+                             ('button-release-event', self.on_release)):
+            self.connect(signal, call)
+
+    # -------- opening and closing
+    def start(self):
+        """Fill it and show it; False if dwm does not know it."""
+        self.realize()
+        self.xid = self.get_window().get_xid()
+        self.dwm, self.scaler = Dwm(), Scaler(self.get_window())
+        if not self.dwm.open(self.xid):
+            print('dwm-overview: dwm does not answer. Is it built with the patch, and started since?', file=sys.stderr)
+            self.dwm.close()
+            self.destroy()
+            return False
+        while not self.load():              # dwm was writing at that moment
+            self.dwm.changed(ANSWER)
+        self.move(*self.area[:2])
+        self.set_size_request(*self.area[2:])
+        self.resize(*self.area[2:])
+        # The first picture is there in the moment the window appears.
+        first = self.get_window().create_similar_surface(cairo.Content.COLOR, *self.area[2:])
+        self.paint(cairo.Context(first))
+        self.scaler.background(first)
+        self.watch = GLib.unix_fd_add_full(GLib.PRIORITY_DEFAULT, self.dwm.fd, GLib.IOCondition.IN, self.on_change)
+        self.show_all()
+        return True
+
+    def on_map(self, *_):
+        self.dwm.take_focus(self.xid)
+        return False
+
+    def leave(self):
+        if not self.leaving:
+            self.leaving = True
+            GLib.source_remove(self.watch)
+            display = self.get_display()
+            self.destroy()          # dwm sees it and gives the focus back
+            display.sync()
+            self.dwm.close()
+            self.closed()
+
+    def go(self, card, window=None):
+        """To a workspace or a window. dwm changes what is below this window first, then it goes away."""
+        if window:
+            self.dwm.tell(FOCUS, card.mask, window.xid)
+        else:
+            self.dwm.tell(VIEW, card.mask)
+        self.dwm.x.XSync(self.dwm.d, 0)
+        self.leave()
+
+    # -------- what there is
+    def load(self):
+        """Read the list and lay everything out; False if it was not complete."""
+        about, windows = self.dwm.windows()
+        if about is None:
+            return False
+        count, self.shown, wx, wy, ww, wh, mx, my, mw, mh, full, layout, masters, share = about
+        part = (wx, wy, ww, wh)
+        self.area = (mx, my, mw, mh) if full else part      # over a full-screen window the bar is not seen either
+        columns, scale = grid(count, self.area[2], self.area[3], ww, wh)
+        w, h, rows = round(ww * scale), round(wh * scale), math.ceil(count / columns)
+        left = (self.area[2] - columns * w - (columns - 1) * GAP) // 2
+        top = (self.area[3] - rows * (h + HEAD) - (rows - 1) * GAP) // 2
+        self.cards = []
+        for i in range(count):
+            row, column = divmod(i, columns)
+            card = Card(i, (left + column * (w + GAP), top + row * (h + HEAD + GAP), w, h + HEAD))
+            mine = sorted((o for o in windows if o.tags & card.mask), key=lambda o: (o.floating, o.floating and o.focused))
+            x, y = card.place[:2]
+            places = tiled(mine, part, masters, share / 10000) if layout == TILE else [
+                (o.x, o.y, o.w, o.h) if layout == FLOAT or o.floating else part for o in mine]
+            card.items = list(zip(mine, spread(places, part, (x + INSIDE, y + HEAD, w - 2 * INSIDE, h - INSIDE))))
+            self.cards.append(card)
+        self.columns = columns
+        for old in set(self.pictures) - {(o.xid, *place[2:], o.shot[3]) for card in self.cards for o, place in card.items}:
+            del self.pictures[old]
+        if self.find(self.marked) is None:
+            here = [c for c in self.cards if c.mask & self.shown] or self.cards
+            self.marked = next(((c.number, o.xid) for c in here for o, _ in c.items if o.focused),
+                               (here[0].number, here[0].items[0][0].xid if here[0].items else None))
+        return True
+
+    def find(self, marked):
+        """(card, window, place) of what marked stands for; None if it is gone."""
+        if marked is None or marked[0] >= len(self.cards):
+            return None
+        card = self.cards[marked[0]]
+        if marked[1] is None:
+            return None if card.items else (card, None, card.place)
+        return next(((card, o, place) for o, place in card.items if o.xid == marked[1]), None)
+
+    def on_change(self, *_):
+        before, good = self.area, False
+        while self.dwm.changed():
+            good = self.load()
+        if good and not self.leaving:
+            if self.area != before:
+                self.move(*self.area[:2])
+                self.resize(*self.area[2:])
+            self.get_window().raise_()
+            self.dwm.take_focus(self.xid)       # dwm gave it to a window
+            self.queue_draw()
+        return True
+
+    # -------- drawing
+    def colour(self, cr, name, alpha=1.0):
+        value = self.look[name]
+        cr.set_source_rgba(*(int(value[i:i + 2], 16) / 255 for i in (1, 3, 5)), alpha)
+
+    def on_draw(self, _widget, cr):
+        self.paint(cr)
+        return True
+
+    def box(self, cr, place, grow=0.0):
+        x, y, w, h = place[0] - grow, place[1] - grow, place[2] + 2 * grow, place[3] + 2 * grow
+        r = min(int(self.look['corners']), w / 2, h / 2)
+        cr.new_sub_path()
+        if not r:
+            cr.rectangle(x, y, w, h)
+            return
+        for cx, cy, a in ((x + w - r, y + r, -1.5708), (x + w - r, y + h - r, 0), (x + r, y + h - r, 1.5708), (x + r, y + r, 3.1416)):
+            cr.arc(cx, cy, r, a, a + 1.5708)
+        cr.close_path()
+
+    def write(self, cr, text, x, y, room, size, colour, bold=False):
+        """One line with its middle at y; returns its width."""
+        layout = PangoCairo.create_layout(cr)
+        layout.set_font_description(Pango.FontDescription.from_string('%s %s%g' % (self.look['font'], 'SemiBold ' if bold else '', size)))
+        layout.set_text(text, -1)
+        layout.set_single_paragraph_mode(True)
+        layout.set_ellipsize(Pango.EllipsizeMode.END)
+        layout.set_width(max(0, int(room)) * Pango.SCALE)
+        width, height = layout.get_pixel_size()
+        self.colour(cr, colour)
+        cr.move_to(round(x), round(y - height / 2))
+        PangoCairo.show_layout(cr, layout)
+        return width
+
+    def paint(self, cr):
+        self.colour(cr, 'background')
+        cr.paint()
+        clip = cr.clip_extents()
+        target = self.pulled and next((c for c in self.cards if hit(c.place, *self.pointer)), None)
+        for card in self.cards:
+            x, y, w, h = card.place
+            if x - 4 > clip[2] or y - 4 > clip[3] or x + w + 4 < clip[0] or y + h + 4 < clip[1]:
+                continue
+            here, aimed = bool(card.mask & self.shown), card is target
+            self.box(cr, card.place)
+            self.colour(cr, 'aimed' if aimed else 'card')
+            cr.fill()
+            self.box(cr, card.place, -0.5)
+            self.colour(cr, 'accent' if aimed else 'line' if here else 'faint')
+            cr.set_line_width(1)
+            cr.stroke()
+            number = str(card.number + 1)
+            if here:                    # as in the bar
+                self.colour(cr, 'selected')
+                cr.rectangle(x + INSIDE, y + 5, 20, 20)
+                cr.fill()
+                self.colour(cr, 'accent')
+                cr.rectangle(x + INSIDE, y + 5, 20, 2)
+                cr.fill()
+            self.write(cr, number, x + INSIDE + 6, y + 15.5, 30, 10, 'text' if here else 'dim', True)
+            for window, place in card.items:
+                if not (self.pulled and self.pulled[1].xid == window.xid):
+                    self.thumb(cr, window, place, self.marked == (card.number, window.xid))
+            if not card.items and self.marked == (card.number, None):
+                self.box(cr, card.place, -1)
+                self.colour(cr, 'accent')
+                cr.set_line_width(2)
+                cr.stroke()
+        if self.pulled:
+            _, window, place, dx, dy = self.pulled
+            self.thumb(cr, window, (round(self.pointer[0] - dx), round(self.pointer[1] - dy), *place[2:]), True)
+
+    def picture(self, window, w, h):
+        """The window in the size in which it is shown, kept until it changes."""
+        key = window.xid, w, h, window.shot[3]
+        if key not in self.pictures:
+            self.pictures[key] = self.scaler.scaled(window.shot, w, h)
+        return self.pictures[key]
+
+    def icon(self, kind, size):
+        if (kind, size) not in self.icons:
+            self.icons[kind, size] = icon_of(kind, size)
+        return self.icons[kind, size]
+
+    def thumb(self, cr, window, place, marked):
+        x, y, w, h = place
+        picture = self.picture(window, w, h)
+        cr.save()
+        cr.rectangle(x, y, w, h)
+        cr.clip()
+        if picture:
+            cr.set_source_surface(picture, x, y)
+            cr.paint()
+        else:                           # it was never seen, such as one that opened behind another
+            self.colour(cr, 'blank')
+            cr.paint()
+            size = 48 if min(w, h) > 90 else 24
+            icon = self.icon(window.kind, size)
+            if icon and min(w, h) > 40:
+                Gdk.cairo_set_source_pixbuf(cr, icon, x + (w - icon.get_width()) // 2, y + (h - STRIP - icon.get_height()) // 2)
+                cr.paint()
+        if h > 2 * STRIP:
+            self.colour(cr, 'title', 0.88)
+            cr.rectangle(x, y + h - STRIP, w, STRIP)
+            cr.fill()
+            icon, at = self.icon(window.kind, 14), x + 6
+            if icon:
+                Gdk.cairo_set_source_pixbuf(cr, icon, at, y + h - STRIP + 4)
+                cr.paint()
+                at += 20
+            if w > 60:
+                self.write(cr, window.title, at, y + h - STRIP / 2, x + w - at - 6, 9, 'text' if marked else 'dim')
+        if marked and not self.pulled and w > 60:
+            cx, cy = x + w - CROSS, y
+            self.colour(cr, 'close' if self.over_cross else 'title', 1 if self.over_cross else 0.88)
+            cr.rectangle(cx, cy, CROSS, CROSS)
+            cr.fill()
+            self.colour(cr, 'title' if self.over_cross else 'text')
+            cr.set_line_width(1.5)
+            for a, b in ((6.5, 13.5), (13.5, 6.5)):
+                cr.move_to(cx + a, cy + 6.5)
+                cr.line_to(cx + b, cy + 13.5)
+            cr.stroke()
+        cr.restore()
+        cr.rectangle(x - 0.5, y - 0.5, w + 1, h + 1)
+        self.colour(cr, 'line')
+        cr.set_line_width(1)
+        if marked:
+            cr.new_path()
+            cr.rectangle(x - 1, y - 1, w + 2, h + 2)
+            self.colour(cr, 'accent')
+            cr.set_line_width(2)
+        cr.stroke()
+
+    def redraw(self, *places):
+        for x, y, w, h in places:
+            self.queue_draw_area(x - 4, y - 4, w + 8, h + 8)
+
+    # -------- pointer
+    def under(self, x, y):
+        """(card, window, place) at a point; the window that is drawn last is on top."""
+        for card in self.cards:
+            if hit(card.place, x, y):
+                for window, place in reversed(card.items):
+                    if hit(place, x, y):
+                        return card, window, place
+                return card, None, card.place
+        return None, None, None
+
+    def mark(self, marked, cross=False):
+        if (marked, cross) == (self.marked, self.over_cross):
+            return
+        old, self.marked, self.over_cross = self.find(self.marked), marked, cross
+        self.redraw(*[found[2] for found in (old, self.find(marked)) if found])
+
+    def on_motion(self, _widget, event):
+        x, y = event.x, event.y
+        if self.pressed and not self.pulled:
+            card, window, place, px, py = self.pressed
+            if window and max(abs(x - px), abs(y - py)) >= PULL:
+                self.pulled, self.pointer = (card, window, place, px - place[0], py - place[1]), (x, y)
+                self.over_cross = False
+                self.queue_draw()
+            return True
+        if self.pulled:
+            _, _, place, dx, dy = self.pulled
+            before, self.pointer = self.pointer, (x, y)
+            cards = [next((c.place for c in self.cards if hit(c.place, *point)), None) for point in (before, self.pointer)]
+            self.redraw(*[(round(px - dx), round(py - dy), *place[2:]) for px, py in (before, self.pointer)],
+                        *([p for p in cards if p] if cards[0] != cards[1] else []))
+            return True
+        card, window, place = self.under(x, y)
+        if window:
+            cross = place[2] > 60 and hit((place[0] + place[2] - CROSS, place[1], CROSS, CROSS), x, y)
+            self.mark((card.number, window.xid), cross)
+        elif card and not card.items:
+            self.mark((card.number, None))
+        elif self.over_cross:
+            self.mark(self.marked)
+        return True
+
+    def on_press(self, _widget, event):
+        if event.type != Gdk.EventType.BUTTON_PRESS:
+            return True
+        card, window, place = self.under(event.x, event.y)
+        if event.button == 2 and window:
+            self.dwm.tell(CLOSE, 0, window.xid)
+        elif event.button == 1:
+            self.on_motion(None, event)         # the pointer may not have moved since it opened
+            if window and self.over_cross:
+                self.dwm.tell(CLOSE, 0, window.xid)
+            else:
+                self.pressed = card, window, place, event.x, event.y
+        return True
+
+    def on_release(self, _widget, event):
+        if event.button != 1 or not self.pressed:
+            return True
+        (card, window, *_), pulled, self.pressed, self.pulled = self.pressed, self.pulled, None, None
+        target = self.under(event.x, event.y)[0]
+        if pulled:
+            if target and target is not card:
+                self.marked = target.number, window.xid
+                self.dwm.tell(TAG, target.mask, window.xid)     # the new list redraws all
+            self.queue_draw()
+        elif card is None:
+            self.leave()                        # beside everything
+        elif target is card:
+            self.go(card, window)
+        return True
+
+    # -------- keys
+    def on_key(self, _widget, event):
+        name = Gdk.keyval_name(Gdk.keyval_to_lower(event.keyval)) or ''
+        found = self.find(self.marked)
+        digit = self.digit(event)
+        if name == 'Escape':
+            if self.pulled:
+                self.pressed = self.pulled = None
+                self.queue_draw()
+            else:
+                self.leave()
+        elif digit is not None and 1 <= digit <= len(self.cards):
+            card = self.cards[digit - 1]
+            if event.state & Gdk.ModifierType.SHIFT_MASK:
+                if found and found[1]:
+                    self.marked = card.number, found[1].xid
+                    self.dwm.tell(TAG, card.mask, found[1].xid)
+            elif not event.state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.MOD1_MASK):
+                self.go(card)
+        elif name in ('Return', 'KP_Enter', 'space') and found:
+            self.go(found[0], found[1])
+        elif name in ('Delete', 'BackSpace') and found and found[1]:
+            self.dwm.tell(CLOSE, 0, found[1].xid)
+        elif name in ('Left', 'Right', 'Up', 'Down') and found:
+            self.step(name, found[2])
+        elif name in ('Tab', 'ISO_Left_Tab'):
+            self.turn(-1 if event.state & Gdk.ModifierType.SHIFT_MASK or name != 'Tab' else 1)
+        return True
+
+    def digit(self, event):
+        """The digit on the key, also with Shift and on a keyboard with other signs there; None without one."""
+        found, _, values = Gdk.Keymap.get_for_display(self.get_display()).get_entries_for_keycode(event.hardware_keycode)
+        for value in values if found else ():
+            sign = Gdk.keyval_to_unicode(value)
+            if 0x30 <= sign <= 0x39:
+                return sign - 0x30
+        return None
+
+    def stops(self):
+        """Everything that can be marked: the windows, and the workspaces without any."""
+        return [((card.number, window.xid if window else None), place) for card in self.cards
+                for window, place in card.items or [(None, card.place)]]
+
+    def turn(self, step):
+        stops = [marked for marked, _ in self.stops()]
+        self.mark(stops[(stops.index(self.marked) + step) % len(stops)] if self.marked in stops else stops[0])
+
+    def step(self, way, place):
+        """To the nearest one in this direction."""
+        x, y = place[0] + place[2] / 2, place[1] + place[3] / 2
+        best = None
+        for marked, (px, py, pw, ph) in self.stops():
+            dx, dy = px + pw / 2 - x, py + ph / 2 - y
+            ahead, aside = {'Left': (-dx, dy), 'Right': (dx, dy), 'Up': (-dy, dx), 'Down': (dy, dx)}[way]
+            if ahead > 4 and (best is None or ahead + 2.5 * abs(aside) < best[0]):
+                best = ahead + 2.5 * abs(aside), marked
+        if best:
+            self.mark(best[1])
+
+
+class Program:
+    """Opens the window when it is asked for, closes it when it is asked for again."""
+    def __init__(self, stays):
+        self.stays, self.window, self.failed = stays, None, False
+        if os.path.exists(PLACE):       # of one that ended without a word
+            os.remove(PLACE)
+        self.socket = socket.socket(socket.AF_UNIX)
+        old = os.umask(0o177)
+        self.socket.bind(PLACE)
+        os.umask(old)
+        self.socket.listen()
+        GLib.unix_fd_add_full(GLib.PRIORITY_DEFAULT, self.socket.fileno(), GLib.IOCondition.IN, self.asked)
+        for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, number, self.end)
+
+    def asked(self, *_):
+        self.socket.accept()[0].close()
+        self.toggle()
+        return True
+
+    def toggle(self):
+        if self.window:
+            self.window.leave()
+            return False
+        window = Overview(self.closed)
+        if window.start():
+            self.window = window
+        else:
+            self.failed = True
+            self.closed()
+        return False
+
+    def closed(self):
+        self.window = None
+        if not self.stays:
+            Gtk.main_quit()
+
+    def end(self):
+        self.stays = False
+        if self.window:
+            self.window.leave()
+        else:
+            Gtk.main_quit()
+        return True
+
+
+def main():
+    GLib.set_prgname('dwm-overview')            # the window class
+    if not Gtk.init_check(sys.argv)[0]:
+        sys.exit('dwm-overview: cannot open display')
+    program = Program('--wait' in sys.argv)
+    if program.stays:
+        GLib.idle_add(lambda: (learn(), False)[1], priority=GLib.PRIORITY_LOW)
+    else:
+        GLib.idle_add(program.toggle)
+    Gtk.main()
+    os.remove(PLACE)
+    return program.failed
+
+
+if __name__ == '__main__':
+    sys.exit(main())

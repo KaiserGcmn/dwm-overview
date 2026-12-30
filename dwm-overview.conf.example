@@ -1,0 +1,21 @@
+# ~/.config/dwm-overview.conf. Everything can be left out; these are the values without it.
+# With devuan-config the colours come from its page "Appearance"; what is written here goes before them.
+background = #0a0c0f
+card = #101318
+# a card under a window that is being pulled
+aimed = #1a2330
+line = #3a4045
+faint = #1a1e22
+accent = #6baaee
+# behind the number of the workspace that is shown
+selected = #1d355a
+text = #e2e4e8
+dim = #a9bbc5
+# behind the names of the windows
+title = #0f1216
+# a window without a picture
+blank = #1a1f26
+close = #e5646e
+# radius in pixels, 0 for square ones
+corners = 10
+font = monospace

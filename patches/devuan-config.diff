@@ -1,0 +1,294 @@
+--- a/Makefile
++++ b/Makefile
+@@ -1,7 +1,7 @@
+ # dwm, built for this desktop. See README.md.
+ 
+ VERSION = 6.8
+-LIBS    = -lX11 -lXinerama -lfontconfig -lXft -lcairo -lm
++LIBS    = -lX11 -lXinerama -lfontconfig -lXft -lXrender -lcairo -lm
+ CFLAGS  = -std=c99 -pedantic -Wall -Wextra -Wno-deprecated-declarations \
+           -Wno-sign-compare -Wno-unused-parameter -Os -I/usr/include/freetype2 \
+           -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700 -DVERSION=\"${VERSION}\" -DXINERAMA
+@@ -10,7 +10,7 @@
+ dwm: ${OBJ}
+ 	${CC} -o $@ ${OBJ} ${LIBS}
+ 
+-${OBJ}: appearance_colors.h config.h drw.h panels.h recover.h systray.h util.h Makefile
++${OBJ}: appearance_colors.h config.h drw.h overview.h panels.h recover.h systray.h util.h Makefile
+ 
+ clean:
+ 	rm -f dwm ${OBJ}
+--- a/config.h
++++ b/config.h
+@@ -97,6 +97,7 @@
+ static char dmenumon[2] = "0"; /* component of dmenucmd, manipulated in spawn() */
+ static const char *dmenucmd[] = { "dmenu_run", "-m", dmenumon, "-fn", dmenufont, NULL };
+ static const char *termcmd[]  = { "urxvt", NULL };
++static const char *overviewcmd[] = { "dwm-overview", NULL };
+ /* opens a window for the clicked panel: "check", "cpu", "ram", "bat", "date" or "time", and the middle
+  * of the panel on the screen; both are set by findpanel() at every click on the status text */
+ static char panelname[8], panelmiddle[12];
+@@ -126,6 +127,7 @@
+ 	{ MODKEY,                       XK_l,      setmfact,       {.f = +0.05} },
+ 	{ MODKEY|ShiftMask,             XK_Return, zoom,           {0} },
+ 	{ MODKEY,                       XK_Tab,    view,           {0} },
++	{ Mod4Mask,                     XK_Tab,    spawn,          {.v = overviewcmd } },
+ 	{ MODKEY,                       XK_q,      killclient,     {0} },
+ 	{ MODKEY,                       XK_t,      setlayout,      {.v = &layouts[0]} },
+ 	{ MODKEY,                       XK_f,      setlayout,      {.v = &layouts[1]} },
+--- a/dwm.c
++++ b/dwm.c
+@@ -112,6 +112,14 @@
+ 	Window win;
+ 	long saved[6];        /* see recover.h */
+ 	long place;
++	Visual *visual;       /* from here on: see overview.h */
++	int visibility;       /* what the X server says: seen in whole, in part or not */
++	int shown;            /* it is on the screen, not beside it, since then (ms) */
++	long since;
++	Pixmap shot;          /* its small picture, made then (ms) */
++	int shotw, shoth;
++	int shotof[2];        /* the size of the window then */
++	long shotat;
+ };
+ 
+ typedef struct {
+@@ -176,6 +184,7 @@
+ static void cleanup(void);
+ static void cleanupmon(Monitor *mon);
+ static void clientmessage(XEvent *e);
++static void closewindow(Client *c);
+ static void configure(Client *c);
+ static void configurenotify(XEvent *e);
+ static void configurerequest(XEvent *e);
+@@ -260,6 +269,7 @@
+ static void updatewindowtype(Client *c);
+ static void updatewmhints(Client *c);
+ static void view(const Arg *arg);
++static void visibilitynotify(XEvent *e);
+ static Client *wintoclient(Window w);
+ static Monitor *wintomon(Window w);
+ static int xerror(Display *dpy, XErrorEvent *ee);
+@@ -275,6 +285,14 @@
+ static void findpanel(const Monitor *m, int x);
+ static int statusbar(int x, int render);
+ 
++/* function declarations: overview.h */
++static void endoverview(void);
++static void freeshot(Client *c);
++static void keepshots(Monitor *m, Client *over);
++static long msnow(void);
++static void overviewmessage(XClientMessageEvent *ev);
++static void publishoverview(void);
++
+ /* function declarations: systray.h */
+ static void addsystrayicon(Window w, long pin);
+ static void cleanupsystray(void);
+@@ -318,12 +336,15 @@
+ 	[MotionNotify] = motionnotify,
+ 	[PropertyNotify] = propertynotify,
+ 	[ResizeRequest] = resizerequest,
+-	[UnmapNotify] = unmapnotify
++	[UnmapNotify] = unmapnotify,
++	[VisibilityNotify] = visibilitynotify
+ };
+ static Atom wmatom[WMLast], netatom[NetLast], xatom[XLast];
+ static Atom recoveratom;
+ static KeySym keymeaning[256]; /* by keycode, see readkeys() */
+ static Atom appearanceatom, barcoloratom; /* colours changed; the bar's background */
++static Atom overviewatom, overviewnames;
++static Window overviewwin;      /* the overview of all workspaces while it is open */
+ static int running = 1;
+ static Cur *cursor[CurLast];
+ static Clr **scheme;
+@@ -447,6 +468,13 @@
+ void
+ arrange(Monitor *m)
+ {
++	Monitor *each;
++
++	/* over: one window fills the screen, or a new one will float over the others */
++	for (each = mons; each; each = each->next)
++		if (!m || each == m)
++			keepshots(each, each->lt[each->sellt]->arrange == monocle
++				|| (each->sel && each->sel->isfloating && !each->sel->shown) ? each->sel : NULL);
+ 	if (m)
+ 		showhide(m->stack);
+ 	else for (m = mons; m; m = m->next)
+@@ -457,6 +485,8 @@
+ 	} else for (m = mons; m; m = m->next)
+ 		arrangemon(m);
+ 	savestate();
++	if (overviewwin)
++		publishoverview();
+ }
+ 
+ void
+@@ -591,6 +621,10 @@
+ 		systraymessage(cme);
+ 		return;
+ 	}
++	if (cme->window == root && cme->message_type == overviewatom) {
++		overviewmessage(cme);
++		return;
++	}
+ 	if (!c)
+ 		return;
+ 	if (cme->message_type == netatom[NetWMState]) {
+@@ -605,6 +639,20 @@
+ }
+ 
+ void
++closewindow(Client *c)
++{
++	if (!sendevent(c->win, wmatom[WMDelete], NoEventMask, wmatom[WMDelete], CurrentTime, 0 , 0, 0)) {
++		XGrabServer(dpy);
++		XSetErrorHandler(xerrordummy);
++		XSetCloseDownMode(dpy, DestroyAll);
++		XKillClient(dpy, c->win);
++		XSync(dpy, False);
++		XSetErrorHandler(xerror);
++		XUngrabServer(dpy);
++	}
++}
++
++void
+ configure(Client *c)
+ {
+ 	XConfigureEvent ce;
+@@ -734,7 +782,8 @@
+ 	else if ((c = wintosystrayicon(ev->window))) {
+ 		removesystrayicon(c);
+ 		systraychanged();
+-	}
++	} else if (overviewwin && ev->window == overviewwin)
++		endoverview();
+ }
+ 
+ void
+@@ -776,6 +825,7 @@
+ }
+ 
+ #include "panels.h"
++#include "overview.h"
+ #include "systray.h"
+ #include "recover.h"
+ 
+@@ -1135,18 +1185,8 @@
+ void
+ killclient(const Arg *arg)
+ {
+-	if (!selmon->sel)
+-		return;
+-
+-	if (!sendevent(selmon->sel->win, wmatom[WMDelete], NoEventMask, wmatom[WMDelete], CurrentTime, 0 , 0, 0)) {
+-		XGrabServer(dpy);
+-		XSetErrorHandler(xerrordummy);
+-		XSetCloseDownMode(dpy, DestroyAll);
+-		XKillClient(dpy, selmon->sel->win);
+-		XSync(dpy, False);
+-		XSetErrorHandler(xerror);
+-		XUngrabServer(dpy);
+-	}
++	if (selmon->sel)
++		closewindow(selmon->sel);
+ }
+ 
+ void
+@@ -1158,6 +1198,8 @@
+ 
+ 	c = ecalloc(1, sizeof(Client));
+ 	c->win = w;
++	c->visual = wa->visual;
++	c->visibility = VisibilityFullyObscured;
+ 	/* geometry */
+ 	c->x = c->oldx = wa->x;
+ 	c->y = c->oldy = wa->y;
+@@ -1190,7 +1232,8 @@
+ 	updatewindowtype(c);
+ 	updatesizehints(c);
+ 	updatewmhints(c);
+-	XSelectInput(dpy, w, EnterWindowMask|FocusChangeMask|PropertyChangeMask|StructureNotifyMask);
++	XSelectInput(dpy, w, EnterWindowMask|FocusChangeMask|PropertyChangeMask|StructureNotifyMask
++		|VisibilityChangeMask);
+ 	grabbuttons(c, 0);
+ 	if (!c->isfloating)
+ 		c->isfloating = c->oldstate = trans != None || c->isfixed;
+@@ -1547,6 +1590,8 @@
+ 	drawbar(m);
+ 	if (!m->sel)
+ 		return;
++	if (m->lt[m->sellt]->arrange == monocle)
++		keepshots(m, m->sel);
+ 	if (m->sel->isfloating || !m->lt[m->sellt]->arrange)
+ 		XRaiseWindow(dpy, m->sel->win);
+ 	if (m->lt[m->sellt]->arrange) {
+@@ -1687,6 +1732,8 @@
+ setfullscreen(Client *c, int fullscreen)
+ {
+ 	if (fullscreen && !c->isfullscreen) {
++		if (ISVISIBLE(c))
++			keepshots(c->mon, c);
+ 		XChangeProperty(dpy, c->win, netatom[NetWMState], XA_ATOM, 32,
+ 			PropModeReplace, (unsigned char*)&netatom[NetWMFullscreen], 1);
+ 		c->isfullscreen = 1;
+@@ -1817,6 +1864,8 @@
+ 	xatom[XembedInfo] = XInternAtom(dpy, "_XEMBED_INFO", False);
+ 	appearanceatom = XInternAtom(dpy, "_APPEARANCE_CHANGED", False);
+ 	barcoloratom = XInternAtom(dpy, "_DWM_BAR_COLOR", False);
++	overviewatom = XInternAtom(dpy, "_DWM_OVERVIEW", False);
++	overviewnames = XInternAtom(dpy, "_DWM_OVERVIEW_NAMES", False);
+ 	/* init cursors */
+ 	cursor[CurNormal] = drw_cur_create(drw, XC_left_ptr);
+ 	cursor[CurResize] = drw_cur_create(drw, XC_sizing);
+@@ -1877,6 +1926,9 @@
+ 	if (!c)
+ 		return;
+ 	if (ISVISIBLE(c)) {
++		if (!c->shown)
++			c->since = msnow();
++		c->shown = 1;
+ 		/* show clients top down */
+ 		XMoveWindow(dpy, c->win, c->x, c->y);
+ 		if ((!c->mon->lt[c->mon->sellt]->arrange || c->isfloating) && !c->isfullscreen)
+@@ -1885,6 +1937,7 @@
+ 	} else {
+ 		/* hide clients bottom up */
+ 		showhide(c->snext);
++		c->shown = 0;
+ 		XMoveWindow(dpy, c->win, WIDTH(c) * -2, c->y);
+ 	}
+ }
+@@ -2044,6 +2097,7 @@
+ 		XSetErrorHandler(xerror);
+ 		XUngrabServer(dpy);
+ 	}
++	freeshot(c);
+ 	free(c);
+ 	focus(NULL);
+ 	updateclientlist();
+@@ -2065,6 +2119,8 @@
+ 	else if ((c = wintosystrayicon(ev->window)) && c->tags)
+ 		/* some programs unmap their icon without taking it out of the tray */
+ 		XMapWindow(dpy, c->win);
++	else if (overviewwin && ev->window == overviewwin)
++		endoverview();
+ }
+ 
+ void
+@@ -2325,6 +2381,15 @@
+ 	arrange(selmon);
+ }
+ 
++void
++visibilitynotify(XEvent *e)
++{
++	Client *c = wintoclient(e->xvisibility.window);
++
++	if (c)
++		c->visibility = e->xvisibility.state;
++}
++
+ Client *
+ wintoclient(Window w)
+ {
