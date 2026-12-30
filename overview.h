@@ -154,7 +154,30 @@ keepshots(Monitor *m, Client *over)
 			takeshot(c);
 }
 
-/* The list for the overview: 17 numbers about the monitor, then 12 for each window. */
+/* The layout of a workspace as three numbers: which one, the windows in the master area and
+ * its share. PERTAG is defined for a dwm in which every workspace has its own (pertag.h). */
+static int
+putlayout(long *v, Monitor *m, int tag)
+{
+	const Layout *lt = m->lt[m->sellt];
+	int masters = m->nmaster;
+	float share = m->mfact;
+#ifdef PERTAG
+	const struct TagView *t = &m->views->of[tag + 1];
+
+	if (tag + 1 != m->views->now) {
+		lt = t->lt[t->sellt];
+		masters = t->nmaster;
+		share = t->mfact;
+	}
+#endif
+	v[0] = lt->arrange == tile ? 0 : lt->arrange ? 2 : 1;
+	v[1] = masters;
+	v[2] = share * 10000 + 0.5;
+	return 3;
+}
+
+/* The list for the overview: 14 numbers about the monitor, 12 for each window, 3 for each workspace. */
 static void
 publishoverview(void)
 {
@@ -171,7 +194,7 @@ publishoverview(void)
 		n++;
 		full |= c->isfullscreen && ISVISIBLE(c);
 	}
-	v = ecalloc(17 + 12 * n, sizeof(long));
+	v = ecalloc(14 + 12 * n + 3 * LENGTH(tags), sizeof(long));
 	room = n * (sizeof(c->name) + 128) + 16;
 	p = names = ecalloc(room, 1);
 	p += sprintf(p, "%u", ++count) + 1;
@@ -188,9 +211,6 @@ publishoverview(void)
 	v[i++] = m->mw;
 	v[i++] = m->mh;
 	v[i++] = full;
-	v[i++] = m->lt[m->sellt]->arrange == tile ? 0 : m->lt[m->sellt]->arrange ? 2 : 1;
-	v[i++] = m->nmaster;
-	v[i++] = m->mfact * 10000 + 0.5;
 	v[i++] = n;
 	for (c = m->clients; c; c = c->next) {
 		v[i++] = c->win;
@@ -214,6 +234,8 @@ publishoverview(void)
 		if (ch.res_name)
 			XFree(ch.res_name);
 	}
+	for (n = 0; n < LENGTH(tags); n++)
+		i += putlayout(v + i, m, n);
 	XChangeProperty(dpy, root, overviewnames, XInternAtom(dpy, "UTF8_STRING", False), 8, PropModeReplace,
 		(unsigned char *)names, p - names);
 	XChangeProperty(dpy, root, overviewatom, XA_CARDINAL, 32, PropModeReplace,

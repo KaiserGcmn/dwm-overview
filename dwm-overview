@@ -191,11 +191,14 @@ class Dwm:
         return False
 
     def windows(self):
-        """(numbers about the monitor, its windows); (None, []) while dwm is writing them: it says when it is done."""
+        """(numbers about the monitor, its windows, the layouts); (None, [], []) while dwm is writing them: it says when it is done."""
         numbers, names = self.read(self.list), (self.read(self.names) or '').split('\0')
         if not numbers or str(numbers[1]) != names[0]:
-            return None, []
-        return numbers[2:16], [Window(numbers[17 + 12 * i:29 + 12 * i], *names[2 * i + 1:2 * i + 3]) for i in range(numbers[16])]
+            return None, [], []
+        count, rest = numbers[13], numbers[14:]
+        layouts = rest[12 * count:]
+        return (numbers[2:13], [Window(rest[12 * i:12 * i + 12], *names[2 * i + 1:2 * i + 3]) for i in range(count)],
+                [layouts[i:i + 3] for i in range(0, len(layouts), 3)])
 
     def close(self):
         self.x.XCloseDisplay(self.d)
@@ -448,10 +451,10 @@ class Overview(Gtk.Window):
     # -------- what there is
     def load(self):
         """Read the list and lay everything out; False if it was not complete."""
-        about, windows = self.dwm.windows()
+        about, windows, layouts = self.dwm.windows()
         if about is None:
             return False
-        count, self.shown, wx, wy, ww, wh, mx, my, mw, mh, full, layout, masters, share = about
+        count, self.shown, wx, wy, ww, wh, mx, my, mw, mh, full = about
         part = (wx, wy, ww, wh)
         self.area = (mx, my, mw, mh) if full else part      # over a full-screen window the bar is not seen either
         columns, scale = grid(count, self.area[2], self.area[3], ww, wh)
@@ -464,6 +467,7 @@ class Overview(Gtk.Window):
             card = Card(i, (left + column * (w + GAP), top + row * (h + HEAD + GAP), w, h + HEAD))
             mine = sorted((o for o in windows if o.tags & card.mask), key=lambda o: (o.floating, o.floating and o.focused))
             x, y = card.place[:2]
+            layout, masters, share = layouts[i]
             places = tiled(mine, part, masters, share / 10000) if layout == TILE else [
                 (o.x, o.y, o.w, o.h) if layout == FLOAT or o.floating else part for o in mine]
             card.items = list(zip(mine, spread(places, part, (x + INSIDE, y + HEAD, w - 2 * INSIDE, h - INSIDE))))
